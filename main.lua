@@ -1167,10 +1167,561 @@ love.graphics.rectangle("fill", px - 2, py - 2, 4, 4)
 end
 
 
+g.guards = {}
+g.dead = false
+g.hstop = 0
+g.c3 = {
+spots = 0,
+ghost = true,
+dmgF = 0,
+alert = "HIDDEN",
+justReset = false
+}
+function fn.angDiff(a, b)
+return (b - a + math.pi) % (math.pi * 2) - math.pi
+end
+function fn.inCover()
+local p = g.p
+if p.vent or p.mode ~= "creep" then return false end
+local ts = g.ts
+local cx = p.x + p.w * 0.5
+local cy = p.y + p.h * 0.5
+local tx = math.floor(cx / ts) + 1
+local ty = math.floor(cy / ts) + 1
+local dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+for i = 1, 4 do
+local nx, ny = tx + dirs[i][1], ty + dirs[i][2]
+if fn.tile(nx, ny) == 2 then
+local dx = cx - (nx - 0.5) * ts
+local dy = cy - (ny - 0.5) * ts
+if dx * dx + dy * dy <= 34 * 34 then
+return true
+      end
+    end
+  end
+return false
+end
+function fn.hasLos(x1, y1, x2, y2, lowCover)
+local dx = x2 - x1
+local dy = y2 - y1
+local dist = math.sqrt(dx * dx + dy * dy)
+if dist < 4 then return true end
+local steps = math.max(1, math.floor(dist / 8))
+local ts = g.ts
+for s = 1, steps - 1 do
+local u = s / steps
+local sx = x1 + dx * u
+local sy = y1 + dy * u
+local tx = math.floor(sx / ts) + 1
+local ty = math.floor(sy / ts) + 1
+if fn.blocksSight(tx, ty) then return false end
+if lowCover and fn.tile(tx, ty) == 2 then return false end
+  end
+return true
+end
+function fn.nearVentTile(tx, ty)
+for i = 1, #g.vents do
+local v = g.vents[i]
+if math.abs(v.tx - tx) <= 1 and math.abs(v.ty - ty) <= 1 then
+return true
+    end
+  end
+return false
+end
+function fn.makeGuard(k, tx, ty, wps)
+local ts = g.ts
+local heavy = (k == "h")
+local gx = (tx - 1) * ts + 6
+local gy = (ty - 1) * ts + 6
+local ang = 0
+if wps and #wps >= 2 then
+ang = math.atan2(wps[2].y - gy, wps[2].x - gx)
+  end
+g.guards[#g.guards + 1] = {
+k = k,
+x = gx,
+y = gy,
+w = heavy and 22 or 20,
+h = heavy and 22 or 20,
+ang = ang,
+tAng = ang,
+st = "patrol",
+susp = 0,
+fov = heavy and 0.62 or 0.58,
+rng = (heavy and 192 or 168) + math.min(36, (g.floor - 1) * 8),
+pSpd = heavy and 64 or 76,
+cSpd = (heavy and 158 or 172) + math.min(28, (g.floor - 1) * 5),
+wps = wps or { { x = gx, y = gy } },
+wi = 1,
+wait = love.math.random() * 1.1,
+scanDir = (love.math.random() < 0.5) and 1 or -1,
+lx = gx,
+ly = gy,
+searchT = 0,
+stuckT = 0,
+atkCd = 0,
+see = false,
+stun = 0
+  }
+end
+
+
+function fn.spawnGuards()
+g.guards = {}
+local ts = g.ts
+local hy = math.floor(g.mh * 0.5)
+local pcx = g.p.x + g.p.w * 0.5
+local pcy = g.p.y + g.p.h * 0.5
+local function farFromP(tx, ty, minD)
+    local cx = (tx - 0.5) * ts
+    local cy = (ty - 0.5) * ts
+    local dx, dy = cx - pcx, cy - pcy
+    return dx * dx + dy * dy >= minD * minD
+  end
+  
+local hallSpawns = (g.floor >= 3) and 2 or 1
+for hIdx = 1, hallSpawns do
+    local ax = (hIdx == 1) and math.max(5, math.floor(g.mw * 0.35)) or math.max(8, math.floor(g.mw * 0.55))
+    local bx = g.mw - 3
+    local sy = (hIdx == 1) and hy or (hy + 1)
+    if not farFromP(ax, sy, 180) then ax = math.min(bx - 4, ax + 6) end
+    local wps = {
+        { x = (ax - 1) * ts + 6, y = (sy - 1) * ts + 6 },
+        { x = (bx - 1) * ts + 6, y = (sy - 1) * ts + 6 }
+    }
+    local k = (hIdx == 2 and g.floor >= 2) and "h" or "g"
+    fn.makeGuard(k, bx, sy, wps)
+  end
+  
+local cands = {}
+for i = 1, #g.rooms do
+    local rm = g.rooms[i]
+    if rm.kind ~= "lobby" and rm.kind ~= "vault" then
+        cands[#cands + 1] = rm
+    end
+  end
+  
+for i = #cands, 2, -1 do
+    local j = love.math.random(1, i)
+    cands[i], cands[j] = cands[j], cands[i]
+  end
+local target = math.min(8, 3 + g.floor)
+for i = 1, #cands do
+    if #g.guards >= target then break end
+    local rm = cands[i]
+    local spots = {}
+    for ty = rm.y1 + 1, rm.y2 - 1 do
+        for tx = rm.x1 + 1, rm.x2 - 1 do
+            if fn.tile(tx, ty) == 0 and not fn.nearVentTile(tx, ty) and farFromP(tx, ty, 195) then
+                spots[#spots + 1] = { tx = tx, ty = ty }
+        end
+      end
+    end
+    if #spots >= 2 then
+        local a = spots[1]
+        local b = spots[#spots]
+        local wps = {
+            { x = (a.tx - 1) * ts + 6, y = (a.ty - 1) * ts + 6 },
+            { x = (b.tx - 1) * ts + 6, y = (b.ty - 1) * ts + 6 }
+      }
+        if #spots >= 4 then
+            local m = spots[math.floor(#spots * 0.5)]
+            wps[#wps + 1] = { x = (m.tx - 1) * ts + 6, y = (m.ty - 1) * ts + 6 }
+      end
+        local k = "g"
+        if rm.kind == "security" and g.floor >= 2 then
+            k = "h"
+      elseif g.floor >= 3 and love.math.random() < 0.35 then
+            k = "h"
+      end
+        fn.makeGuard(k, a.tx, a.ty, wps)
+    end
+  end
+end
+
+function fn.alertNearby(ox, oy, rad, src)
+for i = 1, #g.guards do
+    local gr = g.guards[i]
+    if gr ~= src and gr.stun <= 0 then
+        local dx = (gr.x + gr.w * 0.5) - ox
+        local dy = (gr.y + gr.h * 0.5) - oy
+        if dx * dx + dy * dy <= rad * rad then
+            gr.lx = ox - gr.w * 0.5
+            gr.ly = oy - gr.h * 0.5
+            if gr.st == "patrol" then
+                gr.st = "susp"
+                gr.susp = math.max(gr.susp, 0.55)
+                gr.searchT = 2.8
+        end
+      end
+    end
+  end
+end
+
+
+function fn.hitPlayer(gr)
+local p = g.p
+if (p.inv or 0) > 0 or p.vent or g.dead then return end
+p.hp = p.hp - 1
+p.inv = 1.25
+g.hstop = 0.06
+g.c3.dmgF = 0.30
+fn.addShk(0.24, 6)
+fn.addBits(p.x + p.w * 0.5, p.y + p.h * 0.5, { 0.96, 0.28, 0.32 }, 14, 150)
+if gr then
+    gr.atkCd = 0.85
+    local dx = (p.x + p.w * 0.5) - (gr.x + gr.w * 0.5)
+    local dy = (p.y + p.h * 0.5) - (gr.y + gr.h * 0.5)
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d > 0.1 then
+        fn.moveEnt(p, (dx / d) * 20, (dy / d) * 20)
+    end
+  end
+  
+if p.hp <= 0 then
+    g.dead = true
+    fn.say("BUSTED  -  PRESS R TO RETRY", { 1, 0.32, 0.34 })
+  else
+    fn.say("HIT!  HP " .. p.hp .. "/" .. p.maxHp, { 1, 0.38, 0.34 })
+  end
+end
+
+function fn.stepGuard(gr, tx, ty, spd, dt)
+local dx = tx - gr.x
+local dy = ty - gr.y
+local dist = math.sqrt(dx * dx + dy * dy)
+if dist <= 4 then
+    gr.stuckT = 0
+    return true
+  end
+local ox, oy = gr.x, gr.y
+local vx = (dx / dist) * spd
+local vy = (dy / dist) * spd
+gr.tAng = math.atan2(dy, dx)
+fn.moveEnt(gr, vx * dt, vy * dt)
+local moved = math.abs(gr.x - ox) + math.abs(gr.y - oy)
+if moved < spd * dt * 0.2 then
+    gr.stuckT = gr.stuckT + dt
+  else
+    gr.stuckT = 0
+  end
+return false
+end
+
+local reset2 = fn.reset
+function fn.reset(keepFloor)
+reset2(keepFloor)
+g.dead = false
+g.hstop = 0
+g.c3.spots = 0
+g.c3.ghost = true
+g.c3.dmgF = 0
+g.c3.alert = "HIDDEN"
+g.c3.justReset = true
+g.p.hp = 3
+g.p.maxHp = 3
+g.p.inv = 0
+fn.spawnGuards()
+end
+
+local upd2 = love.update
+function love.update(dt)
+local step = math.min(dt, 0.025)
+if g.dead then
+    cupid.update(dt)
+    if g.msgT > 0 then g.msgT = math.max(0, g.msgT - step) end
+    if g.shk > 0 then g.shk = math.max(0, g.shk - step) end
+    if g.c3.dmgF > 0 then g.c3.dmgF = math.max(0, g.c3.dmgF - step) end
+    if cupid.input.pressed("reset") then
+        fn.reset(false)
+    end
+    return
+  end
+  
+if g.hstop > 0 then
+    cupid.update(dt)
+    g.hstop = math.max(0, g.hstop - step)
+    return
+  end
+  
+g.c3.justReset = false
+upd2(dt)
+if g.c3.justReset then return end
+if g.c3.dmgF > 0 then g.c3.dmgF = math.max(0, g.c3.dmgF - step) end
+if g.p.inv and g.p.inv > 0 then g.p.inv = math.max(0, g.p.inv - step) end
+for i = 1, #g.rings do
+local r = g.rings[i]
+  if not r.heard and r.maxR >= 50 then
+        r.heard = true
+        fn.alertNearby(r.x, r.y, r.maxR + 24, nil)
+    end
+  end
+
+  
+local p = g.p
+local pcx = p.x + p.w * 0.5
+local pcy = p.y + p.h * 0.5
+local cov = fn.inCover()
+local anyChase = false
+local anySusp = false
+for i = 1, #g.guards do
+    local gr = g.guards[i]
+    if gr.atkCd > 0 then gr.atkCd = math.max(0, gr.atkCd - step) end
+    if gr.stun > 0 then
+        gr.stun = math.max(0, gr.stun - step)
+        gr.see = false
+    else
+        local gcx = gr.x + gr.w * 0.5
+        local gcy = gr.y + gr.h * 0.5
+        local dx = pcx - gcx
+        local dy = pcy - gcy
+        local dist = math.sqrt(dx * dx + dy * dy)
+        local angToP = math.atan2(dy, dx)
+        local diff = math.abs(fn.angDiff(gr.ang, angToP))
+        local effRng = gr.rng * (p.mode == "creep" and 0.85 or 1.0)
+        local canSee = false
+        if not p.vent and dist <= effRng then
+            if (diff <= gr.fov or dist < 26) and fn.hasLos(gcx, gcy, pcx, pcy, cov) then
+                canSee = true
+        end
+      end
+        gr.see = canSee
+        if canSee then
+            local rate = (dist < 75 and 2.6 or 1.35) * (p.mode == "sprint" and 1.35 or 1.0)
+            gr.susp = math.min(1, gr.susp + rate * step)
+            gr.lx = p.x
+            gr.ly = p.y
+            gr.searchT = 3.8
+            gr.tAng = angToP
+            if gr.susp >= 1 then
+                if gr.st ~= "chase" then
+                    g.c3.spots = g.c3.spots + 1
+                    g.c3.ghost = false
+                    fn.say("SPOTTED!  BREAK LINE OF SIGHT", { 1, 0.32, 0.34 })
+                    fn.addRing(gcx, gcy, 150, { 1, 0.32, 0.34 }, "radio")
+                    fn.alertNearby(pcx, pcy, 175, gr)
+          end
+                gr.st = "chase"
+        elseif gr.st == "patrol" and gr.susp >= 0.32 then
+                gr.st = "susp"
+        end
+      end
+        if gr.st == "chase" then
+            anyChase = true
+            local arrived = fn.stepGuard(gr, gr.lx, gr.ly, gr.cSpd, step)
+            if not canSee then
+                gr.searchT = gr.searchT - step
+                if arrived or gr.stuckT > 0.65 or gr.searchT <= 0 then
+                    gr.st = "susp"
+                    gr.searchT = 3.0
+                    gr.stuckT = 0
+          end
+        end
+      elseif gr.st == "susp" then
+            anySusp = true
+            local arrived = fn.stepGuard(gr, gr.lx, gr.ly, gr.pSpd * 1.15, step)
+            if arrived or gr.stuckT > 0.65 then
+                gr.searchT = gr.searchT - step
+                gr.tAng = gr.tAng + gr.scanDir * 1.4 * step
+                if love.math.random() < 0.02 then gr.scanDir = -gr.scanDir end
+                if gr.searchT <= 0 then
+                    gr.st = "patrol"
+                    gr.susp = 0
+                    gr.stuckT = 0
+          end
+        end
+      else
+            gr.susp = math.max(0, gr.susp - 0.55 * step)
+            if gr.wait > 0 then
+                gr.wait = gr.wait - step
+                gr.tAng = gr.tAng + gr.scanDir * 0.65 * step
+        else
+                local wp = gr.wps[gr.wi]
+                if wp then
+                    local arrived = fn.stepGuard(gr, wp.x, wp.y, gr.pSpd, step)
+                    if arrived or gr.stuckT > 0.8 then
+                        gr.wi = (gr.wi % #gr.wps) + 1
+                        gr.wait = 0.8 + love.math.random() * 0.9
+                        gr.scanDir = -gr.scanDir
+                        gr.stuckT = 0
+            end
+          end
+        end
+      end
+      
+        local turnSpd = (gr.st == "chase") and 8.5 or 4.5
+        gr.ang = gr.ang + fn.angDiff(gr.ang, gr.tAng) * math.min(1, step * turnSpd)
+        if not p.vent and gr.atkCd <= 0 and fn.hit(p, gr) then
+            fn.hitPlayer(gr)
+      end
+    end
+  end
+  
+if anyChase then
+    g.c3.alert = "CHASE"
+  elseif anySusp then
+    g.c3.alert = "ALERT"
+  elseif cov then
+    g.c3.alert = "COVER"
+  else
+    g.c3.alert = "HIDDEN"
+  end
+end
+
+local drawW2 = fn.drawWorld
+function fn.drawWorld()
+drawW2()
+local ts = g.ts
+local cov = fn.inCover()
+if cov and not g.p.vent then
+    love.graphics.setColor(0.32, 0.92, 1)
+    love.graphics.rectangle("line", g.p.x - 3, g.p.y - 3, g.p.w + 6, g.p.h + 6)
+  end
+  
+if g.p.inv and g.p.inv > 0 and math.floor(love.timer.getTime() * 18) % 2 == 0 then
+    love.graphics.setColor(1, 0.28, 0.32, 0.75)
+    love.graphics.rectangle("fill", g.p.x, g.p.y, g.p.w, g.p.h)
+  end
+
+  
+for i = 1, #g.guards do
+    local gr = g.guards[i]
+    if gr.stun <= 0 then
+        local gcx = gr.x + gr.w * 0.5
+        local gcy = gr.y + gr.h * 0.5
+        local cCol = { 0.96, 0.86, 0.34, 0.14 }
+        if gr.st == "chase" then cCol = { 1, 0.24, 0.28, 0.22 }
+      elseif gr.st == "susp" then cCol = { 1, 0.58, 0.22, 0.18 } end
+        local radT = math.ceil(gr.rng / ts)
+        local gtx = math.floor(gcx / ts) + 1
+        local gty = math.floor(gcy / ts) + 1
+        love.graphics.setColor(cCol)
+        for ty = math.max(2, gty - radT), math.min(g.mh - 1, gty + radT) do
+            for tx = math.max(2, gtx - radT), math.min(g.mw - 1, gtx + radT) do
+                if not fn.blocksSight(tx, ty) then
+                    local tcx = (tx - 0.5) * ts
+                    local tcy = (ty - 0.5) * ts
+                    local dx, dy = tcx - gcx, tcy - gcy
+                    local d = math.sqrt(dx * dx + dy * dy)
+                    if d <= gr.rng and d > 8 then
+                        local a = math.atan2(dy, dx)
+                        if math.abs(fn.angDiff(gr.ang, a)) <= gr.fov then
+                            if fn.hasLos(gcx, gcy, tcx, tcy, false) then
+                                love.graphics.rectangle("fill", (tx - 1) * ts + 2, (ty - 1) * ts + 2, ts - 4, ts - 4)
+                end
+              end
+            end
+          end
+        end
+      end
+
+      
+        if gr.st == "chase" or gr.st == "susp" then
+            love.graphics.setColor(gr.st == "chase" and { 1, 0.32, 0.34, 0.8 } or { 1, 0.72, 0.24, 0.75 })
+            love.graphics.rectangle("line", gr.lx + 3, gr.ly + 3, gr.w - 6, gr.h - 6)
+      end
+    end
+  end
+
+  
+for i = 1, #g.guards do
+    local gr = g.guards[i]
+    local heavy = (gr.k == "h")
+    local col = heavy and { 0.76, 0.26, 0.30 } or { 0.88, 0.44, 0.24 }
+    if gr.stun > 0 then col = { 0.36, 0.48, 0.56 } end
+    love.graphics.setColor(col)
+    love.graphics.rectangle("fill", gr.x, gr.y, gr.w, gr.h)
+    love.graphics.setColor(heavy and { 1, 0.82, 0.42 } or { 1, 0.92, 0.82 })
+    love.graphics.rectangle("line", gr.x, gr.y, gr.w, gr.h)
+    if heavy then
+        love.graphics.setColor(0.16, 0.14, 0.18)
+        love.graphics.rectangle("fill", gr.x + 4, gr.y + 4, gr.w - 8, 4)
+    end
+
+    
+    local vx = gr.x + gr.w * 0.5 + math.cos(gr.ang) * 7 - 3
+    local vy = gr.y + gr.h * 0.5 + math.sin(gr.ang) * 7 - 3
+    love.graphics.setColor(gr.st == "chase" and { 1, 0.2, 0.2 } or { 1, 0.94, 0.45 })
+    love.graphics.rectangle("fill", vx, vy, 6, 6)
+    if gr.st == "chase" or gr.st == "susp" or gr.susp > 0.1 then
+        local bw = 20
+        local bx = gr.x + gr.w * 0.5 - bw * 0.5
+        local by = gr.y - 12
+        love.graphics.setColor(0.08, 0.09, 0.12)
+        love.graphics.rectangle("fill", bx, by, bw, 5)
+        love.graphics.setColor(gr.st == "chase" and { 1, 0.24, 0.28 } or { 1, 0.80, 0.24 })
+        love.graphics.rectangle("fill", bx, by, math.floor(bw * math.min(1, gr.susp)), 5)
+        if gr.st == "chase" or gr.st == "susp" then
+            love.graphics.printf(gr.st == "chase" and "!" or "?", gr.x, gr.y - 26, gr.w, "center")
+      end
+    end
+  end
+end
+
+
+local draw2 = love.draw
+function love.draw()
+draw2()
+local sc = 4
+local mw = g.mw * sc
+local mx = g.w - mw - 14
+local my = 12
+for i = 1, #g.guards do
+    local gr = g.guards[i]
+    local gx = mx + ((gr.x + gr.w * 0.5) / g.ts) * sc
+    local gy = my + ((gr.y + gr.h * 0.5) / g.ts) * sc
+    local col = (gr.st == "chase") and { 1, 0.24, 0.28 } or ((gr.st == "susp") and { 1, 0.68, 0.22 } or { 0.98, 0.88, 0.36 })
+    love.graphics.setColor(col)
+    love.graphics.rectangle("fill", gx - 2, gy - 2, 4, 4)
+  end
+  
+local aCol = { 0.36, 0.94, 0.78 }
+if g.c3.alert == "CHASE" then aCol = { 1, 0.28, 0.32 }
+  elseif g.c3.alert == "ALERT" then aCol = { 1, 0.72, 0.24 }
+  elseif g.c3.alert == "COVER" then aCol = { 0.34, 0.88, 1 } end
+love.graphics.setColor(0.08, 0.09, 0.12, 0.90)
+love.graphics.rectangle("fill", 12, 132, 234, 42)
+love.graphics.setColor(aCol)
+love.graphics.rectangle("line", 12, 132, 234, 42)
+love.graphics.setColor(0.84, 0.88, 0.92)
+love.graphics.print("HP", 20, 146)
+local maxHp = g.p.maxHp or 3
+local curHp = g.p.hp or 3
+for i = 1, maxHp do
+    local px = 46 + (i - 1) * 20
+    love.graphics.setColor(i <= curHp and { 0.96, 0.30, 0.36 } or { 0.20, 0.22, 0.28 })
+    love.graphics.rectangle("fill", px, 146, 16, 14)
+    love.graphics.setColor(0.06, 0.07, 0.09)
+    love.graphics.rectangle("line", px, 146, 16, 14)
+  end
+  
+love.graphics.setColor(aCol)
+love.graphics.printf(g.c3.alert, 146, 146, 92, "right")
+if g.c3.dmgF > 0 then
+    love.graphics.setColor(0.95, 0.18, 0.22, g.c3.dmgF * 1.1)
+    love.graphics.rectangle("fill", 0, 0, g.w, g.h)
+  end
+  
+if g.dead then
+    love.graphics.setColor(0.04, 0.05, 0.07, 0.80)
+    love.graphics.rectangle("fill", 0, 0, g.w, g.h)
+    local bx = math.floor(g.w * 0.5 - 170)
+    local by = math.floor(g.h * 0.5 - 56)
+    love.graphics.setColor(0.11, 0.12, 0.16)
+    love.graphics.rectangle("fill", bx, by, 340, 112)
+    love.graphics.setColor(1, 0.30, 0.34)
+    love.graphics.rectangle("line", bx, by, 340, 112)
+    love.graphics.rectangle("fill", bx, by, 340, 5)
+    love.graphics.printf("BUSTED  -  FLOOR " .. g.floor, bx, by + 26, 340, "center")
+    love.graphics.setColor(0.84, 0.88, 0.92)
+    love.graphics.printf("PRESS [R] TO RETRY HEIST", bx, by + 64, 340, "center")
+  end
+end
 
 
 
 
 
+      
 
 
